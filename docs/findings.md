@@ -93,7 +93,8 @@ benefit stays in reserve.**
 
 Testing it would mean re-running the matrix with `--max-concurrency` well past
 170 on ShareGPT, and seeing whether the `awq` / `base` ratio collapses or holds.
-That is the natural follow-up to this lab.
+The load test in point 6 did exactly that: the ratio collapses (from 2.82 to
+1.30) and never climbs back.
 
 ## 3. Manual tuning has no measurable effect
 
@@ -174,11 +175,132 @@ latency and the model size you can reach.** On p4d, going from 1 to 4 GPUs drops
 TTFT from 66 to 33 ms. Horizontal scaling never reaches that gain: adding
 replicas does not improve the latency of a single request.
 
+## 6. Under load: the AWQ gain shrinks, and the freed memory does not help throughput
+
+Load test run on December 19, 2026, as a follow-up to point 2: same GPU (L40S
+46 GB, a different RunPod pod), same vLLM 0.29.0, unchanged `base`, `awq` and
+`tuned` configs. Protocol: ShareGPT only, unlimited request rate,
+`--max-concurrency` at 10, 64, 170, 256, 350 and 512, and 4 × N prompts (500 at
+least). Prefix Repetition is left out: prefix sharing in the cache would blur
+the saturation point this test looks for. The data is in
+[`results/load-sweep/`](../results/load-sweep/), and the full table, with the
+server-side columns (running and waiting requests, KV cache usage, preemptions),
+in [`results/load-sweep/report.md`](../results/load-sweep/report.md).
+
+### The prediction, written before the run
+
+- `base` saturates around 169 concurrent requests (72,496 tokens / 429 per
+  request), `awq` around 444, `tuned` around 459.
+- Once the cache is full: throughput plateaus, TTFT explodes, ITL stays flat.
+- `tuned` beats `awq` by about 3 % (its cache is 3 % larger), and its
+  `--max-num-seqs 512` may help between 256 and 350.
+- If point 2 is right, the `awq` / `base` ratio drops as load rises, then climbs
+  back once the `base` cache is saturated: a U-shaped curve.
+
+### What was measured
+
+| Concurrency | `base` (tok/s) | `awq` (tok/s) | `tuned` (tok/s) | `awq` / `base` | TTFT `awq` | TTFT `tuned` |
+|---|---|---|---|---|---|---|
+| 10 | 440 | 1,243 | 1,245 | **2.82** | 74 ms | 75 ms |
+| 64 | 1,847 | 3,628 | 3,826 | 1.96 | 280 ms | 281 ms |
+| 170 | 2,902 | 4,278 | 4,504 | 1.47 | 0.85 s | 0.85 s |
+| 256 | 3,294 | 4,318 | 4,310 | 1.31 | 1.5 s | 1.5 s |
+| 350 | 2,950 | 4,007 | 3,980 | 1.36 | 8.7 s | **2.1 s** |
+| 512 | 3,205 | 4,154 | 3,780 | **1.30** | 22.3 s | **3.1 s** |
+
+Total token throughput, mean TTFT.
+
+![Throughput under load](../figures/load-throughput.png)
+
+![TTFT under load](../figures/load-ttft.png)
+
+![ITL under load](../figures/load-itl.png)
+
+### What it shows
+
+**There is no U-shaped curve.** The `awq` / `base` ratio goes from 2.82 to
+about 1.3 and never climbs back. All three configs plateau between 170 and 256
+requests: around 3,000 to 3,300 tokens/s for `base`, around 4,000 to 4,300 for
+`awq` and `tuned`.
+
+**At saturation, weight size no longer matters.** With 256 requests running, all
+three configs show the same ITL, about 102 ms, even though the `base` weights
+are 2.9× heavier. Weight reads, which explained everything at 10 requests, are
+no longer the bottleneck. What takes over (compute, reading the KV cache of 256
+sequences, prefills interleaved by chunked prefill) is not identified here: that
+would take profiling a decode step.
+
+**`base` is the only config that saturates its memory.** Its KV cache reaches
+89 % at 170 requests, then stays at 100 % from 256 onward, with 241, 416 and 597
+preemptions at 256, 350 and 512. Saturation lands between 170 and 256 rather
+than at 169, because a running request does not yet occupy its 429 tokens.
+
+**`awq` never fills more than 51 % of its cache.** The default `--max-num-seqs`
+(256 in this version) caps the number of running requests: the server log never
+shows more than 256. Beyond that, requests wait in the queue, hence a TTFT of
+8.7 s at 350 and 22 s at 512, with half the cache empty. With default settings,
+the memory AWQ frees goes unused.
+
+**`tuned` lifts that cap, and trades waiting for slowness.** With
+`--max-num-seqs 512`, it runs up to 509 requests at once and fills its cache to
+95 %. Its throughput does not rise: +5 % at 64 and 170, around 0 at 256 and 350, -9 % at 512, on a single run per point. At
+512, TTFT drops from 22.3 to 3.1 s, but ITL doubles, from 113 to 229 ms. Over an
+average 206-token response, total duration does not improve: about 46 s for
+`awq` against about 50 s for `tuned`. That is a good trade for interactive use,
+where the first token matters, not for batch processing.
+
+### Verdict
+
+1. At 10 requests, AWQ gives 2.8× throughput through weight reads (weights 2.9×
+   lighter, ITL from 42 to 15 ms), with a nearly empty KV cache.
+2. From 170 to 256 requests, throughput plateaus for all three configs (about
+   3,000 tokens/s for `base`, 4,200 for `awq` and `tuned`) and the AWQ advantage
+   drops to 1.3×. With 256 requests running, all three show the same ITL: weight
+   size no longer matters.
+3. `base` is the only config that saturates its memory (100 %, up to 597
+   preemptions at 512). `awq` stays below 51 % of its cache, capped by the
+   default `--max-num-seqs` = 256.
+4. `tuned` (`--max-num-seqs 512`) does not raise throughput: at 512 it trades a
+   22 s TTFT for 3 s, at the cost of a doubled ITL (113 to 229 ms), with no gain
+   in total response time.
+5. AWQ speeds things up first by lightening weight reads. The memory it frees
+   does not help throughput on this GPU and this workload, and only helps
+   latency if `--max-num-seqs` is raised.
+
+### The prediction against the measurements
+
+| Prediction | Measurement |
+|---|---|
+| `base` saturates around 169 | right, between 170 and 256 |
+| `awq` and `tuned` saturate around 444 and 459 | throughput plateaus much earlier, from 170, for a reason that is not memory; for `awq`, the real limit is `--max-num-seqs` |
+| Throughput plateaus, TTFT explodes | right for `base` and `awq`; `tuned` keeps its TTFT in check (3.1 s at 512) |
+| ITL stays flat once saturated | right as long as the batch stops growing; it rises before, and keeps rising for `tuned` |
+| `tuned` beats `awq` by about 3 % | wrong on throughput; the `--max-num-seqs` intuition was right, but the effect is on latency |
+| U-shaped `awq` / `base` ratio | refuted |
+
+### Limits of this test
+
+- **One run per point.** Gaps of a few percent (`tuned` against `awq` at 64 and
+  170, for instance) cannot be told apart from noise.
+- **The pod is not the one from point 2**: 16 vCPUs against 32. Throughput and
+  ITL depend on the GPU, but TTFT also depends on the CPU (tokenization,
+  scheduling). The 10-request point also follows a different protocol
+  (unlimited rate, 500 prompts, against 10 requests per second and 2,000
+  prompts): it is not directly comparable to the point 2 run, even though the
+  throughputs are close (1,243 against 1,334 tokens/s for `awq`).
+- **The server-side columns are sampled every 10 s.** The maxima for running
+  and waiting requests and for cache usage are therefore approximate.
+- **ShareGPT only.** With long contexts the cache saturates much earlier, and
+  the memory AWQ frees might then matter for throughput.
+- **The bottleneck at saturation is not identified**: this test shows it is no
+  longer weight reads, not what it is.
+
 ## What the lab does not measure
 
-- **The KV cache under pressure.** This campaign's main limitation, detailed in
-  point 2: `--max-concurrency 10` leaves the cache at 6 % of its usable capacity,
-  so the chapter's central lever is never exercised.
+- **The KV cache under pressure with long contexts.** The original campaign
+  capped concurrency at 10 (cache at 6 %). The load test in point 6 has since
+  saturated the `base` cache on ShareGPT, but not with long contexts, where the
+  memory AWQ frees might matter for throughput.
 - **Quantized model degradation.** The harness measures throughput, not output
   quality at 4 bits. A 2.77× throughput gain says nothing about the precision
   cost, and the memory-versus-quality tradeoff is the second of the chapter's

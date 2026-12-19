@@ -95,7 +95,8 @@ mémoire reste en réserve.**
 
 Pour le tester il faudrait relancer la matrice avec `--max-concurrency` bien
 au-delà de 170 sur ShareGPT, et regarder si le rapport `awq` / `base` s'écrase ou
-tient. C'est la suite naturelle de ce lab.
+tient. C'est ce qu'a fait le test de charge du point 6 : le rapport s'écrase
+(de 2,82 à 1,30) et ne remonte pas.
 
 ## 3. Le réglage manuel n'a aucun effet mesurable
 
@@ -178,11 +179,136 @@ latence et la taille de modèle accessible.** Sur p4d, passer de 1 à 4 GPU fait
 tomber le TTFT de 66 à 33 ms. Ce gain-là, le scaling horizontal ne l'atteint
 jamais : ajouter des répliques n'améliore pas la latence d'une requête.
 
+## 6. Sous charge : le gain AWQ fond, et la mémoire libérée ne sert pas au débit
+
+Test de charge du 19 décembre 2026, qui fait suite au point 2 : même GPU (L40S
+46 Go, un autre pod RunPod), même vLLM 0.29.0, configs `base`, `awq` et `tuned`
+inchangées. Protocole : ShareGPT seul, débit de requêtes illimité,
+`--max-concurrency` à 10, 64, 170, 256, 350 et 512, et 4 × N prompts (500 au
+minimum). Prefix Repetition est écarté : le partage des préfixes dans le cache
+brouillerait le point de saturation qu'on cherche. Les données sont dans
+[`results/load-sweep/`](../results/load-sweep/), et le tableau complet, avec les
+colonnes vues par le serveur (requêtes en cours et en attente, remplissage du KV
+cache, préemptions), dans
+[`results/load-sweep/report.md`](../results/load-sweep/report.md).
+
+### La prédiction, écrite avant le run
+
+- `base` sature vers 169 requêtes simultanées (72 496 tokens / 429 par requête),
+  `awq` vers 444, `tuned` vers 459.
+- Une fois le cache plein : le débit plafonne, le TTFT explose, l'ITL reste
+  stable.
+- `tuned` dépasse `awq` d'environ 3 % (son cache est 3 % plus grand), et son
+  `--max-num-seqs 512` peut l'aider entre 256 et 350.
+- Si le point 2 est juste, le rapport `awq` / `base` baisse quand la charge
+  monte, puis remonte une fois le cache de `base` saturé : une courbe en U.
+
+### Ce qui a été mesuré
+
+| Concurrence | `base` (tok/s) | `awq` (tok/s) | `tuned` (tok/s) | `awq` / `base` | TTFT `awq` | TTFT `tuned` |
+|---|---|---|---|---|---|---|
+| 10 | 440 | 1 243 | 1 245 | **2,82** | 74 ms | 75 ms |
+| 64 | 1 847 | 3 628 | 3 826 | 1,96 | 280 ms | 281 ms |
+| 170 | 2 902 | 4 278 | 4 504 | 1,47 | 0,85 s | 0,85 s |
+| 256 | 3 294 | 4 318 | 4 310 | 1,31 | 1,5 s | 1,5 s |
+| 350 | 2 950 | 4 007 | 3 980 | 1,36 | 8,7 s | **2,1 s** |
+| 512 | 3 205 | 4 154 | 3 780 | **1,30** | 22,3 s | **3,1 s** |
+
+Débit total en tokens par seconde, TTFT moyen.
+
+![Débit selon la charge](../figures/load-throughput.png)
+
+![TTFT selon la charge](../figures/load-ttft.png)
+
+![ITL selon la charge](../figures/load-itl.png)
+
+### Ce que ça montre
+
+**Il n'y a pas de courbe en U.** Le rapport `awq` / `base` passe de 2,82 à
+environ 1,3 et ne remonte pas. Les trois configs plafonnent entre 170 et 256
+requêtes : vers 3 000 à 3 300 tokens/s pour `base`, vers 4 000 à 4 300 pour
+`awq` et `tuned`.
+
+**À saturation, la taille des poids ne compte plus.** À 256 requêtes en cours,
+les trois configs ont la même ITL, environ 102 ms, alors que les poids de `base`
+sont 2,9× plus lourds. La lecture des poids, qui expliquait tout à 10 requêtes,
+n'est donc plus le goulot. Ce qui prend le relais (le calcul, la lecture du KV
+cache de 256 séquences, les prefills intercalés par le chunked prefill) n'est
+pas identifié ici : il faudrait profiler une étape de décodage.
+
+**`base` est la seule config qui sature sa mémoire.** Son KV cache monte à 89 %
+à 170 requêtes, puis reste à 100 % à partir de 256, avec 241, 416 et 597
+préemptions à 256, 350 et 512. La saturation arrive entre 170 et 256 plutôt
+qu'à 169, parce qu'une requête en cours n'occupe pas encore ses 429 tokens.
+
+**`awq` ne remplit jamais plus de 51 % de son cache.** La valeur par défaut de
+`--max-num-seqs` (256 dans cette version) plafonne le nombre de requêtes en
+cours : le log serveur n'en montre jamais plus de 256. Au-delà, les requêtes
+attendent leur tour, d'où un TTFT de 8,7 s à 350 et de 22 s à 512, avec la
+moitié du cache vide. La mémoire libérée par AWQ reste inutilisée avec les
+réglages par défaut.
+
+**`tuned` lève ce plafond, et échange de l'attente contre de la lenteur.** Avec
+`--max-num-seqs 512`, il traite jusqu'à 509 requêtes à la fois et remplit son
+cache à 95 %. Son débit ne monte pas : +5 % à 64 et 170, autour de 0 à 256 et 350, -9 % à 512, sur un seul run par point.
+À 512, le TTFT tombe de 22,3 à 3,1 s, mais l'ITL double, de 113 à 229 ms. Sur une
+réponse moyenne de 206 tokens, la durée totale ne baisse pas : environ 46 s pour
+`awq` contre environ 50 s pour `tuned`. C'est un bon compromis pour un usage
+interactif, où le premier token compte, pas pour du traitement en lot.
+
+### Verdict
+
+1. À 10 requêtes, AWQ donne ×2,8 de débit grâce à la lecture des poids (2,9× plus
+   légers, ITL de 42 à 15 ms), avec un KV cache presque vide.
+2. Dès 170 à 256 requêtes, le débit plafonne pour les trois configs (environ
+   3 000 tokens/s pour `base`, 4 200 pour `awq` et `tuned`) et l'avantage d'AWQ
+   tombe à ×1,3. À 256 requêtes en cours, les trois ont la même ITL : la taille
+   des poids ne compte plus.
+3. `base` est la seule config qui sature sa mémoire (100 %, jusqu'à 597
+   préemptions à 512). `awq` ne dépasse pas 51 % de son cache, bridé par la
+   valeur par défaut `--max-num-seqs` = 256.
+4. `tuned` (`--max-num-seqs 512`) n'augmente pas le débit : à 512, il échange un
+   TTFT de 22 s contre 3 s, au prix d'une ITL doublée (113 à 229 ms), sans gain
+   sur la durée totale d'une réponse.
+5. AWQ accélère d'abord en allégeant la lecture des poids. La mémoire qu'il
+   libère ne profite pas au débit sur ce GPU et cette charge, et ne sert la
+   latence que si l'on relève `--max-num-seqs`.
+
+### La prédiction face aux mesures
+
+| Prédiction | Mesure |
+|---|---|
+| `base` sature vers 169 | juste, entre 170 et 256 |
+| `awq` et `tuned` saturent vers 444 et 459 | le débit plafonne bien avant, dès 170, pour une raison qui n'est pas la mémoire ; pour `awq`, la vraie limite est `--max-num-seqs` |
+| Le débit plafonne, le TTFT explose | juste pour `base` et `awq` ; `tuned` contient son TTFT (3,1 s à 512) |
+| L'ITL reste stable une fois saturé | juste tant que le batch cesse de grossir ; elle monte avant, et continue de monter pour `tuned` |
+| `tuned` dépasse `awq` d'environ 3 % | faux en débit ; l'intuition sur `--max-num-seqs` était juste, mais l'effet porte sur la latence |
+| Courbe en U du rapport `awq` / `base` | réfutée |
+
+### Les limites de ce test
+
+- **Un seul run par point.** Les écarts de quelques pourcents (`tuned` contre
+  `awq` à 64 et 170, par exemple) ne se distinguent pas du bruit.
+- **Le pod n'est pas celui du point 2** : 16 vCPU contre 32. Le débit et l'ITL
+  dépendent du GPU, mais le TTFT dépend aussi du CPU (tokenisation,
+  ordonnancement). Le point à 10 requêtes suit aussi un autre protocole (débit
+  illimité, 500 prompts, contre 10 requêtes par seconde et 2 000 prompts) : il
+  n'est pas directement comparable au run du point 2, même si les débits sont
+  proches (1 243 contre 1 334 tokens/s pour `awq`).
+- **Les colonnes vues par le serveur sont échantillonnées toutes les 10 s.** Les
+  maxima de requêtes en cours, en attente et de remplissage du cache sont donc
+  approchés.
+- **ShareGPT seul.** Sur des contextes longs, le cache sature bien plus tôt, et
+  la mémoire libérée par AWQ pourrait cette fois compter pour le débit.
+- **Le goulot à saturation n'est pas identifié** : ce test montre qu'il ne
+  s'agit plus de la lecture des poids, pas ce qu'il est.
+
 ## Ce que le lab ne mesure pas
 
-- **Le KV cache sous pression.** La limite principale de cette campagne, détaillée
-  au point 2 : `--max-concurrency 10` laisse le cache à 6 % de sa capacité utile,
-  donc le levier central du chapitre n'est jamais sollicité.
+- **Le KV cache sous pression sur des contextes longs.** La campagne d'origine
+  plafonnait la concurrence à 10 (cache à 6 %). Le test de charge du point 6 a
+  depuis saturé le cache de `base` sur ShareGPT, mais pas sur des contextes
+  longs, où la mémoire libérée par AWQ pourrait compter pour le débit.
 - **La dégradation du modèle quantifié.** Le harnais mesure le débit, pas la
   qualité des sorties en 4 bits. Un ×2,77 de throughput ne dit rien du coût en
   précision, et l'arbitrage mémoire contre qualité est le deuxième des cinq

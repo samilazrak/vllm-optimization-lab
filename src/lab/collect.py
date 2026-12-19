@@ -6,18 +6,23 @@ Joint deux sources par la clé `config` :
 
 C'est cette jointure qui fait l'intérêt du tableau : mettre le throughput en face
 de la taille du KV cache qui l'explique.
+
+RESULTS_DIR choisit la campagne à consolider (par défaut results/, la campagne
+d'origine ; results/load-sweep pour le test de charge).
 """
 
 from __future__ import annotations
 
 import csv
 import json
+import os
 from pathlib import Path
 
 from lab.parse_startup import parse_file
 
-RAW = Path("results/raw")
-SUMMARY = Path("results/summary.csv")
+RESULTS = Path(os.environ.get("RESULTS_DIR", "results"))
+RAW = RESULTS / "raw"
+SUMMARY = RESULTS / "summary.csv"
 
 # Les clés reprises du JSON de vllm bench serve, dans l'ordre d'affichage.
 BENCH_FIELDS = [

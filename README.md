@@ -14,6 +14,11 @@ cache enabling bigger batches, is not what produced it: at `--max-concurrency
 unquantized baseline. The gain comes from weight memory bandwidth during
 decoding, and the numbers pin it down to the decimal.
 
+A follow-up load test pushed concurrency up to 512. The AWQ advantage shrinks
+from 2.8× to 1.3× and never comes back: throughput plateaus before the AWQ
+cache fills up, and the default `--max-num-seqs` (256) leaves half of that cache
+unused. Raising it improves time to first token, not throughput.
+
 Reaching that conclusion took more than running `vllm bench serve`, which
 reports throughput and latency but says nothing about how GPU memory is split.
 That split is what explains the results, and it only exists in the server's
@@ -112,6 +117,17 @@ cache. Saving prefill does not show up on a decode-dominated workload.
 
 **4. Distributed serving depends on the interconnect, not the GPU.** Not
 reproduced here, see [docs/findings.md](docs/findings.md).
+
+**5. Under load, the AWQ gain shrinks to 1.3×.** A load test from 10 to 512
+concurrent requests shows all three configs plateauing between 170 and 256
+requests. With 256 requests running, they share the same ITL (about 102 ms):
+weight size no longer matters. Only `base` saturates its KV cache. `awq` stays
+below 51 % of its cache, capped by the default `--max-num-seqs` of 256, so its
+TTFT reaches 22 s at 512 requests. `tuned` lifts that cap: TTFT drops to 3.1 s,
+but ITL doubles and throughput does not move. Details in
+[docs/findings.md, point 6](docs/findings.md).
+
+![Throughput under load](figures/load-throughput.png)
 
 ## Divergences from the book
 
@@ -239,6 +255,14 @@ make collect   # results/raw/*.json → results/summary.csv
 make report    # results/summary.csv → results/report.md + figures/
 ```
 
+The load test (on the GPU pod), then its report (anywhere):
+
+```bash
+DATASETS=sharegpt CONCURRENCIES="10 64 170 256 350 512" ./scripts/03-sweep.sh
+RESULTS_DIR=results/load-sweep make collect   # after copying the -c<N> runs into results/load-sweep/raw/
+PYTHONPATH=src python -m lab.load_report      # → results/load-sweep/report.md + figures/load-*.png
+```
+
 ## Layout
 
 | Path | Role |
@@ -250,18 +274,18 @@ make report    # results/summary.csv → results/report.md + figures/
 | [`src/lab/parse_startup.py`](src/lab/parse_startup.py) | Pulls memory figures out of vLLM logs |
 | [`src/lab/collect.py`](src/lab/collect.py) | Joins bench + load logs → `results/summary.csv` |
 | [`src/lab/report.py`](src/lab/report.py) | Comparison tables and figures |
+| [`src/lab/load_report.py`](src/lab/load_report.py) | Load test report: server-side columns and figures |
 | [`results/summary.csv`](results/summary.csv) | The 6 runs, one row each |
 | [`results/report.md`](results/report.md) | Generated report |
 | `results/raw/` | Bench JSON and startup logs, versioned |
+| [`results/load-sweep/`](results/load-sweep/) | The load test: 18 runs, raw data, report |
 | [`docs/findings.md`](docs/findings.md) | Interpretation, gaps to the book, what is not reproduced |
 
 ## Limitations
 
-- **Concurrency is capped at 10 on the client side.** This is the limitation that
-  weighs most on the conclusions: it leaves the KV cache at 6 % of its usable
-  capacity and therefore prevents measuring the effect the book attributes to
-  quantization. Testing it would mean pushing `--max-concurrency` past 170 on
-  ShareGPT, or lengthening contexts substantially.
+- **The original campaign caps concurrency at 10.** It leaves the KV cache at
+  6 % of its usable capacity. The load test (point 5 above) has since pushed
+  concurrency to 512 on ShareGPT, but long contexts remain untested.
 - **Distributed serving (step 8 of the book) is not reproduced.** It requires two
   multi-GPU pods with different interconnects. The `tp2` and `tp4` configs exist
   in `01-serve.sh` but are not in the default matrix. The reasoning and the

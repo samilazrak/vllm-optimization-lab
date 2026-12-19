@@ -15,6 +15,12 @@ baseline non quantifiée. Le gain vient de la bande passante mémoire sur la
 lecture des poids pendant le décodage, et les mesures le démontrent à la
 décimale près.
 
+Un test de charge a ensuite poussé la concurrence jusqu'à 512. L'avantage d'AWQ
+passe de 2,8× à 1,3× et ne revient pas : le débit plafonne avant que le cache
+d'AWQ se remplisse, et la valeur par défaut de `--max-num-seqs` (256) laisse la
+moitié de ce cache inutilisée. La relever améliore le délai avant le premier
+token, pas le débit.
+
 Y arriver demandait plus que lancer `vllm bench serve`, qui donne le débit et la
 latence mais ne dit rien de la répartition de la mémoire GPU. Or c'est elle qui
 explique les résultats, et elle ne vit que dans les logs de démarrage du
@@ -114,6 +120,17 @@ dominée par le décodage.
 
 **4. Le multi-GPU dépend de l'interconnexion, pas du GPU.** Non reproduit ici,
 voir [docs/findings.fr.md](docs/findings.fr.md).
+
+**5. Sous charge, le gain AWQ tombe à 1,3×.** Un test de charge de 10 à 512
+requêtes simultanées montre les trois configs plafonner entre 170 et 256
+requêtes. À 256 requêtes en cours, elles ont la même ITL (environ 102 ms) : la
+taille des poids ne compte plus. Seule `base` sature son KV cache. `awq` reste
+sous 51 % de son cache, bridé par la valeur par défaut `--max-num-seqs` = 256,
+donc son TTFT atteint 22 s à 512 requêtes. `tuned` lève ce plafond : le TTFT
+tombe à 3,1 s, mais l'ITL double et le débit ne bouge pas. Détails dans
+[docs/findings.fr.md, point 6](docs/findings.fr.md).
+
+![Débit selon la charge](figures/load-throughput.png)
 
 ## Écarts au livre
 
@@ -247,6 +264,14 @@ make collect   # results/raw/*.json → results/summary.csv
 make report    # results/summary.csv → results/report.md + figures/
 ```
 
+Le test de charge (sur le pod GPU), puis son rapport (partout) :
+
+```bash
+DATASETS=sharegpt CONCURRENCIES="10 64 170 256 350 512" ./scripts/03-sweep.sh
+RESULTS_DIR=results/load-sweep make collect   # après avoir copié les runs -c<N> dans results/load-sweep/raw/
+PYTHONPATH=src python -m lab.load_report      # → results/load-sweep/report.md + figures/load-*.png
+```
+
 ## Structure
 
 | Chemin | Rôle |
@@ -258,18 +283,19 @@ make report    # results/summary.csv → results/report.md + figures/
 | [`src/lab/parse_startup.py`](src/lab/parse_startup.py) | Extraction des chiffres mémoire des logs vLLM |
 | [`src/lab/collect.py`](src/lab/collect.py) | Jointure bench + chargement → `results/summary.csv` |
 | [`src/lab/report.py`](src/lab/report.py) | Tableaux comparatifs et figures |
+| [`src/lab/load_report.py`](src/lab/load_report.py) | Rapport du test de charge : colonnes vues par le serveur et figures |
 | [`results/summary.csv`](results/summary.csv) | Les 6 runs, une ligne chacun |
 | [`results/report.md`](results/report.md) | Rapport généré |
 | `results/raw/` | JSON de bench et logs de démarrage, versionnés |
+| [`results/load-sweep/`](results/load-sweep/) | Le test de charge : 18 runs, données brutes, rapport |
 | [`docs/findings.fr.md`](docs/findings.fr.md) | Interprétation, écarts au livre, ce qui n'est pas reproduit |
 
 ## Limites
 
-- **La concurrence est plafonnée à 10 côté client.** C'est la limite qui pèse le
-  plus sur les conclusions : elle laisse le KV cache à 6 % de sa capacité utile
-  et empêche donc de mesurer l'effet que le livre attribue à la quantification.
-  Pour le tester il faudrait monter `--max-concurrency` au-delà de 170 sur
-  ShareGPT, ou allonger fortement les contextes.
+- **La campagne d'origine plafonne la concurrence à 10.** Elle laisse le KV cache
+  à 6 % de sa capacité utile. Le test de charge (point 5 ci-dessus) a depuis
+  poussé la concurrence jusqu'à 512 sur ShareGPT, mais les contextes longs
+  restent à tester.
 - **Le serving distribué (étape 8 du livre) n'est pas reproduit.** Il demande deux
   pods multi-GPU aux interconnexions différentes. Les configs `tp2` et `tp4`
   existent dans `01-serve.sh` mais ne sont pas dans la matrice par défaut. Le
