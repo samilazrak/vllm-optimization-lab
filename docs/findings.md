@@ -225,10 +225,76 @@ requests: around 3,000 to 3,300 tokens/s for `base`, around 4,000 to 4,300 for
 
 **At saturation, weight size no longer matters.** With 256 requests running, all
 three configs show the same ITL, about 102 ms, even though the `base` weights
-are 2.9× heavier. Weight reads, which explained everything at 10 requests, are
-no longer the bottleneck. What takes over (compute, reading the KV cache of 256
-sequences, prefills interleaved by chunked prefill) is not identified here: that
-would take profiling a decode step.
+are 2.9× heavier. The back-of-the-envelope calculation below shows why.
+
+### The theoretical cost of a decode step
+
+At each step, the GPU produces one token for every running request. That takes
+two jobs: reading the weights and the KV cache from memory, and doing the matrix
+multiplications. Both durations can be estimated from the L40S datasheet
+(864 GB/s of memory bandwidth, 362 TFLOPS dense FP16):
+
+- **read**: the weights (27.52 or 9.44 GiB) plus the occupied KV cache, at
+  160 KB per token. That value comes from the logs (11.06 GiB for 72,496 tokens)
+  and matches the theory: 40 layers × 8 KV heads × 128 dimensions × 2 (K and V)
+  × 2 bytes;
+- **compute**: about 28 GFLOP per processed token (2 × 14 billion parameters
+  used), for the decoding requests plus the interleaved prompt tokens, derived
+  from the measured input throughput.
+
+**At 10 requests** (1 block ≈ 2 ms):
+
+```
+          read                 compute    measured
+base   █████████████████ 35   ▏ 2         █████████████████████ 42
+awq    ██████ 12              ▏ 2         ███████ 15
+```
+
+The numbers add up. Reads account for 82 to 83 % of the measured time for both
+configs, and compute is negligible. This is an independent confirmation of
+point 2: AWQ reads 3× less, so it runs almost 3× faster.
+
+**At 256 requests** (1 block ≈ 4 ms):
+
+```
+          read          compute (100 %)    measured
+base   ████████████ 48   ████████ 33       ██████████████████████████ 103
+awq    ███████ 29        █████████ 38      █████████████████████████ 102
+                                           └── ~55-65 ms nothing explains ──┘
+```
+
+The numbers no longer add up. Even adding read and compute, `awq` only reaches
+67 ms out of 102. Two things remain certain:
+
+- **reads are no longer the limit**: if they were, `awq` (29 ms) would be much
+  faster than `base` (48 ms), yet their measured times are equal;
+- **compute is the same for both configs**, since AWQ only stores the weights
+  in 4 bits and computes in 16 bits. It is the most likely candidate, but it
+  only explains 102 ms if the GPU runs at about 35 % of its theoretical peak.
+
+The rest may come from kernels that are less efficient at large batch sizes
+(4-bit kernels included), from attention, or from the CPU (16 vCPUs) scheduling
+256 requests at every step. Only profiling a decode step can settle it.
+
+**The crossover explains why the AWQ advantage shrinks so fast.** Compute
+outweighs weight reads from 50 to 150 tokens per step for `awq`, but only from
+155 to 440 for `base` (depending on whether the GPU runs at 35 % or 100 % of
+its peak):
+
+```
+requests →     10        64          170         256
+awq      :  [read ][------------- compute + ? -----------]
+base     :  [---------- read ---------][--- compute + ? ----]
+```
+
+`awq` has little to read, so compute catches up early. `base` stays read-bound
+for longer. In between, `awq` has already hit its ceiling while `base` is still
+gaining throughput, and the gap narrows from 2.8 to 1.3.
+
+These numbers are orders of magnitude: vendor peaks are never reached, and
+context lengths are averages.
+
+### The other observations
 
 **`base` is the only config that saturates its memory.** Its KV cache reaches
 89 % at 170 requests, then stays at 100 % from 256 onward, with 241, 416 and 597
@@ -292,8 +358,10 @@ where the first token matters, not for batch processing.
   and waiting requests and for cache usage are therefore approximate.
 - **ShareGPT only.** With long contexts the cache saturates much earlier, and
   the memory AWQ frees might then matter for throughput.
-- **The bottleneck at saturation is not identified**: this test shows it is no
-  longer weight reads, not what it is.
+- **The bottleneck at saturation is only identified by elimination**: weight
+  reads are ruled out, compute is the most likely candidate, but the numbers
+  only add up if the GPU runs at about 35 % of its theoretical peak. What
+  consumes the rest takes profiling.
 
 ## What the lab does not measure
 

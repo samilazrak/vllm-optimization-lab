@@ -231,10 +231,77 @@ requêtes : vers 3 000 à 3 300 tokens/s pour `base`, vers 4 000 à 4 300 pour
 
 **À saturation, la taille des poids ne compte plus.** À 256 requêtes en cours,
 les trois configs ont la même ITL, environ 102 ms, alors que les poids de `base`
-sont 2,9× plus lourds. La lecture des poids, qui expliquait tout à 10 requêtes,
-n'est donc plus le goulot. Ce qui prend le relais (le calcul, la lecture du KV
-cache de 256 séquences, les prefills intercalés par le chunked prefill) n'est
-pas identifié ici : il faudrait profiler une étape de décodage.
+sont 2,9× plus lourds. Le calcul théorique ci-dessous dit pourquoi.
+
+### Le calcul théorique d'une étape de décodage
+
+À chaque étape, le GPU produit un token pour chaque requête en cours. Il a pour
+cela deux tâches : lire en mémoire les poids et le KV cache, et faire les
+multiplications de matrices. Les deux durées s'estiment à partir de la fiche du
+L40S (864 Go/s de bande passante, 362 TFLOPS en FP16 sans sparsité) :
+
+- **lecture** : les poids (27,52 ou 9,44 GiB) plus le KV cache occupé, à 160 Ko
+  par token. Cette valeur sort des logs (11,06 GiB pour 72 496 tokens) et colle
+  à la théorie : 40 couches × 8 têtes KV × 128 dimensions × 2 (K et V) ×
+  2 octets ;
+- **calcul** : environ 28 GFLOP par token traité (2 × 14 milliards de
+  paramètres utilisés), pour les requêtes en décodage plus les tokens de prompt
+  intercalés, déduits du débit d'entrée mesuré.
+
+**À 10 requêtes** (1 bloc ≈ 2 ms) :
+
+```
+          lire                 calculer   mesuré
+base   █████████████████ 35   ▏ 2         █████████████████████ 42
+awq    ██████ 12              ▏ 2         ███████ 15
+```
+
+Le compte colle. La lecture explique 82 à 83 % du temps mesuré pour les deux
+configs, et le calcul est négligeable. C'est une confirmation indépendante du
+point 2 : AWQ lit 3× moins, donc il va presque 3× plus vite.
+
+**À 256 requêtes** (1 bloc ≈ 4 ms) :
+
+```
+          lire          calculer (100 %)   mesuré
+base   ████████████ 48   ████████ 33       ██████████████████████████ 103
+awq    ███████ 29        █████████ 38      █████████████████████████ 102
+                                           └── ~55-65 ms que rien n'explique ──┘
+```
+
+Le compte ne colle plus. Même en additionnant lecture et calcul, `awq`
+n'atteint que 67 ms sur 102. Deux choses restent sûres :
+
+- **la lecture ne limite plus** : si elle limitait, `awq` (29 ms) serait bien
+  plus rapide que `base` (48 ms), alors que leurs temps mesurés sont égaux ;
+- **le calcul est le même pour les deux configs**, puisqu'AWQ ne stocke que les
+  poids en 4 bits et calcule en 16 bits. C'est le candidat le plus probable,
+  mais il n'explique les 102 ms que si le GPU tourne à environ 35 % de sa
+  puissance théorique.
+
+Le reste peut venir de kernels moins efficaces à gros batch (dont les kernels
+4 bits), de l'attention, ou du CPU (16 vCPU) qui ordonnance 256 requêtes à
+chaque étape. Seul un profilage d'une étape de décodage peut trancher.
+
+**La bascule explique pourquoi l'avantage d'AWQ fond si vite.** Le calcul pèse
+plus lourd que la lecture des poids à partir de 50 à 150 tokens par étape pour
+`awq`, mais seulement à partir de 155 à 440 pour `base` (selon que le GPU tourne
+à 35 % ou à 100 % de sa puissance) :
+
+```
+requêtes →     10        64          170         256
+awq      :  [lire ][------------- calculer + ? ----------]
+base     :  [---------- lire ---------][--- calculer + ? ---]
+```
+
+`awq` a peu à lire, donc le calcul le rattrape tôt. `base` reste plus longtemps
+limité par la lecture. Entre les deux, `awq` est déjà au plafond pendant que
+`base` gagne encore en débit, et l'écart se resserre de 2,8 à 1,3.
+
+Ces chiffres sont des ordres de grandeur : les pics constructeur ne sont jamais
+atteints, et les longueurs de contexte sont des moyennes.
+
+### Les autres constats
 
 **`base` est la seule config qui sature sa mémoire.** Son KV cache monte à 89 %
 à 170 requêtes, puis reste à 100 % à partir de 256, avec 241, 416 et 597
@@ -300,8 +367,10 @@ interactif, où le premier token compte, pas pour du traitement en lot.
   approchés.
 - **ShareGPT seul.** Sur des contextes longs, le cache sature bien plus tôt, et
   la mémoire libérée par AWQ pourrait cette fois compter pour le débit.
-- **Le goulot à saturation n'est pas identifié** : ce test montre qu'il ne
-  s'agit plus de la lecture des poids, pas ce qu'il est.
+- **Le goulot à saturation n'est identifié que par élimination** : la lecture
+  des poids est exclue, le calcul est le candidat le plus probable, mais les
+  chiffres ne collent que si le GPU tourne à environ 35 % de sa puissance
+  théorique. Ce qui consomme le reste demande un profilage.
 
 ## Ce que le lab ne mesure pas
 
