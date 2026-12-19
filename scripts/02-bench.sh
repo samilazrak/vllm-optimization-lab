@@ -2,15 +2,21 @@
 # Étapes 5 et 6 : envoyer le trafic sur un serveur déjà démarré et sauvegarder
 # les métriques en JSON.
 #
-#   ./scripts/02-bench.sh <config> <sharegpt|prefix>
+#   ./scripts/02-bench.sh <config> <sharegpt|prefix> [concurrence]
 #
 # <config> ne sert qu'à nommer le fichier de résultat : c'est la clé de jointure
 # avec le log de démarrage correspondant, dans collect.py.
+#
+# Sans [concurrence] : le protocole du livre (10 requêtes en vol, débit plafonné).
+# Avec [concurrence] : test de charge. Débit illimité, N requêtes en vol, et
+# 4 × N prompts (500 au minimum, NUM_PROMPTS pour forcer une autre valeur).
+# Le fichier de résultat prend le suffixe -c<N> : <config>__sharegpt-c256.json.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
 CONFIG="${1:?usage: 02-bench.sh <config> <sharegpt|prefix>}"
 DATASET="${2:?usage: 02-bench.sh <config> <sharegpt|prefix>}"
+CONCURRENCY="${3:-}"
 PORT="${PORT:-8000}"
 
 # Le modèle passé au bench doit correspondre à celui que sert le serveur : c'est
@@ -20,7 +26,18 @@ case "$CONFIG" in
   *)    MODEL="${AWQ_MODEL:-Qwen/Qwen3-14B-AWQ}" ;;
 esac
 
-OUT="results/raw/${CONFIG}__${DATASET}.json"
+if [ -n "$CONCURRENCY" ]; then
+  RATE=inf
+  MAX_CONC="$CONCURRENCY"
+  DEFAULT_PROMPTS=$(( CONCURRENCY * 4 > 500 ? CONCURRENCY * 4 : 500 ))
+  NUM="${NUM_PROMPTS:-$DEFAULT_PROMPTS}"
+  RUN="${CONFIG}__${DATASET}-c${CONCURRENCY}"
+else
+  MAX_CONC=10
+  RUN="${CONFIG}__${DATASET}"
+fi
+
+OUT="results/raw/${RUN}.json"
 
 COMMON=(--backend vllm --base-url "http://localhost:${PORT}"
         --model "$MODEL" --burstiness 1.0
@@ -34,16 +51,23 @@ case "$DATASET" in
   sharegpt)
     ARGS=(--dataset-name sharegpt
           --dataset-path data/ShareGPT_V3_unfiltered_cleaned_split.json
-          --num-prompts 2000 --request-rate 10 --max-concurrency 10) ;;
+          --num-prompts "${NUM:-2000}" --request-rate "${RATE:-10}"
+          --max-concurrency "$MAX_CONC") ;;
   prefix)
     ARGS=(--dataset-name prefix_repetition
-          --num-prompts 1000 --request-rate 5 --max-concurrency 10
+          --num-prompts "${NUM:-1000}" --request-rate "${RATE:-5}"
+          --max-concurrency "$MAX_CONC"
           --prefix-repetition-num-prefixes 10) ;;
   *) echo "Dataset inconnu : $DATASET" >&2; exit 1 ;;
 esac
 
-echo "Bench $CONFIG / $DATASET → $OUT"
-vllm bench serve "${COMMON[@]}" "${ARGS[@]}" | tee "results/raw/${CONFIG}__${DATASET}.console.log"
+echo "Bench $CONFIG / $DATASET${CONCURRENCY:+ / concurrence $CONCURRENCY} → $OUT"
+vllm bench serve "${COMMON[@]}" "${ARGS[@]}" | tee "results/raw/${RUN}.console.log"
+
+# Compteurs du serveur après le run (préemptions, requêtes en attente…). Ils sont
+# cumulés depuis le démarrage : faire la différence entre deux runs successifs.
+curl -sf "http://localhost:${PORT}/metrics" > "results/raw/${RUN}.metrics.txt" || \
+  echo "(/metrics indisponible, compteurs non sauvegardés)"
 
 echo
 echo "Utilisation GPU pendant ce run (à relancer en parallèle du bench pour être utile) :"
