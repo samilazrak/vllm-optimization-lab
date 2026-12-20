@@ -17,7 +17,9 @@ decoding, and the numbers pin it down to the decimal.
 A follow-up load test pushed concurrency up to 512. The AWQ advantage shrinks
 from 2.8× to 1.3× and never comes back: throughput plateaus before the AWQ
 cache fills up, and the default `--max-num-seqs` (256) leaves half of that cache
-unused. Raising it improves time to first token, not throughput.
+unused. Raising it improves time to first token, not throughput. With long
+contexts (2,048-token prompts), the gain goes from 2.25× to 1.5×: AWQ runs 2.4×
+more requests, but each step is 1.6× slower.
 
 Reaching that conclusion took more than running `vllm bench serve`, which
 reports throughput and latency but says nothing about how GPU memory is split.
@@ -124,10 +126,18 @@ requests. With 256 requests running, they share the same ITL (about 102 ms):
 weight size no longer matters. Only `base` saturates its KV cache. `awq` stays
 below 51 % of its cache, capped by the default `--max-num-seqs` of 256, so its
 TTFT reaches 22 s at 512 requests. `tuned` lifts that cap: TTFT drops to 3.1 s,
-but ITL doubles and throughput does not move. Details in
+but ITL doubles and throughput does not move. An `awq512` config, which only
+changes `--max-num-seqs`, behaves exactly like `tuned`. The repeats measure 1
+to 3 % noise between runs, and show that the 5 % lead of `tuned` at 170 came
+from the prefix cache, warm on the first pass. Details in
 [docs/findings.md, point 6](docs/findings.md).
 
 ![Throughput under load](figures/load-throughput.png)
+
+With long contexts, `awq` saturates its cache too at 128 requests, and the
+`awq` / `base` ratio drops from 2.25 to 1.48, without coming back.
+
+![Throughput under load, long contexts](figures/long-throughput.png)
 
 ## Divergences from the book
 
@@ -263,6 +273,16 @@ RESULTS_DIR=results/load-sweep make collect   # after copying the -c<N> runs int
 PYTHONPATH=src python -m lab.load_report      # → results/load-sweep/report.md + figures/load-*.png
 ```
 
+The repeats, `awq512` and the long contexts:
+
+```bash
+CONFIGS=awq512 DATASETS=sharegpt CONCURRENCIES="256 350 512" ./scripts/03-sweep.sh
+RUN_TAG=r2 CONFIGS="base awq tuned" DATASETS=sharegpt CONCURRENCIES="170 256 512" ./scripts/03-sweep.sh
+CONFIGS="base awq tuned" DATASETS=long CONCURRENCIES="8 16 32 64 128" ./scripts/03-sweep.sh
+RESULTS_DIR=results/long-context make collect
+RESULTS_DIR=results/long-context FIG_PREFIX=long PYTHONPATH=src python -m lab.load_report
+```
+
 ## Layout
 
 | Path | Role |
@@ -278,14 +298,16 @@ PYTHONPATH=src python -m lab.load_report      # → results/load-sweep/report.md
 | [`results/summary.csv`](results/summary.csv) | The 6 runs, one row each |
 | [`results/report.md`](results/report.md) | Generated report |
 | `results/raw/` | Bench JSON and startup logs, versioned |
-| [`results/load-sweep/`](results/load-sweep/) | The load test: 18 runs, raw data, report |
+| [`results/load-sweep/`](results/load-sweep/) | The ShareGPT load test: 39 runs, raw data, report |
+| [`results/long-context/`](results/long-context/) | The long-context load test: 15 runs, raw data, report |
 | [`docs/findings.md`](docs/findings.md) | Interpretation, gaps to the book, what is not reproduced |
 
 ## Limitations
 
 - **The original campaign caps concurrency at 10.** It leaves the KV cache at
-  6 % of its usable capacity. The load test (point 5 above) has since pushed
-  concurrency to 512 on ShareGPT, but long contexts remain untested.
+  6 % of its usable capacity. The load test (point 5 above) has since saturated
+  the cache, on ShareGPT and with long contexts, but only attributes GPU time at
+  saturation through calculation: profiling is still missing.
 - **Distributed serving (step 8 of the book) is not reproduced.** It requires two
   multi-GPU pods with different interconnects. The `tp2` and `tp4` configs exist
   in `01-serve.sh` but are not in the default matrix. The reasoning and the

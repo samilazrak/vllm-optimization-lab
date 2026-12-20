@@ -192,6 +192,12 @@ colonnes vues par le serveur (requêtes en cours et en attente, remplissage du K
 cache, préemptions), dans
 [`results/load-sweep/report.md`](../results/load-sweep/report.md).
 
+Une deuxième session, le 20 décembre, sur un troisième pod (même GPU, même
+version), a répondu à trois questions laissées ouvertes : `awq` avec seulement
+`--max-num-seqs 512`, deux répétitions à 170, 256 et 512, et des contextes
+longs. Ses résultats sont plus bas, dans
+[« Deuxième session »](#deuxième-session--trois-questions-ouvertes).
+
 ### La prédiction, écrite avant le run
 
 - `base` sature vers 169 requêtes simultanées (72 496 tokens / 429 par requête),
@@ -317,7 +323,10 @@ réglages par défaut.
 
 **`tuned` lève ce plafond, et échange de l'attente contre de la lenteur.** Avec
 `--max-num-seqs 512`, il traite jusqu'à 509 requêtes à la fois et remplit son
-cache à 95 %. Son débit ne monte pas : +5 % à 64 et 170, autour de 0 à 256 et 350, -9 % à 512, sur un seul run par point.
+cache à 95 %. Son débit ne monte pas : +5 % à 64 et 170, autour de 0 à 256 et
+350, -9 % à 512. Les +5 % à 64 et 170 sont un artefact de mesure, expliqué dans
+la deuxième session : les répétitions donnent `awq` et `tuned` égaux à 0,2 %
+près à 170.
 À 512, le TTFT tombe de 22,3 à 3,1 s, mais l'ITL double, de 113 à 229 ms. Sur une
 réponse moyenne de 206 tokens, la durée totale ne baisse pas : environ 46 s pour
 `awq` contre environ 50 s pour `tuned`. C'est un bon compromis pour un usage
@@ -352,10 +361,154 @@ interactif, où le premier token compte, pas pour du traitement en lot.
 | `tuned` dépasse `awq` d'environ 3 % | faux en débit ; l'intuition sur `--max-num-seqs` était juste, mais l'effet porte sur la latence |
 | Courbe en U du rapport `awq` / `base` | réfutée |
 
+### Deuxième session : trois questions ouvertes
+
+La prédiction a de nouveau été écrite avant le run. Les configs `base`, `awq`
+et `tuned` sont inchangées ; s'y ajoute `awq512`, c'est-à-dire `awq` avec
+`--max-num-seqs 512` et rien d'autre.
+
+#### `max-num-seqs` explique à lui seul le comportement de `tuned`
+
+Prédiction : avec le plafond levé, `awq512` rattrape le TTFT de `tuned`, son ITL
+double et son débit ne bouge pas.
+
+| À 512 requêtes | `awq` | `awq512` | `tuned` |
+|---|---|---|---|
+| Débit total (tok/s) | 4 070 | 3 734 | 3 762 |
+| TTFT moyen | 22,4 s | 3,8 s | 3,2 s |
+| ITL moyenne | 114 ms | 230 ms | 230 ms |
+| Requêtes en cours (max) | 256 | 512 | 512 |
+
+`awq512` se comporte comme `tuned`, à 3 % près en débit (un seul run pour
+`awq512`). Les autres réglages de `tuned` (mémoire à 0,95, budget de 8 192
+tokens par étape, block size 16) ne changent presque rien sur ShareGPT. La
+prédiction était juste sur le TTFT et l'ITL, fausse sur le débit : relever le
+plafond coûte environ 8 % de débit à 512.
+
+#### Le bruit est faible, et l'écart de 5 % venait du cache de préfixes
+
+Prédiction : le bruit entre runs est d'environ 5 %, donc les +5 % de `tuned` à
+64 et 170 sont du bruit.
+
+Les répétitions r2 et r3 tournent sur le même pod, l'une après l'autre. Entre
+elles, l'écart est de 1 à 3 % : à 256, `awq` donne 4 264 et 4 270 tokens/s,
+`tuned` 4 260 et 4 298. À 170, en revanche, le run de la première session
+(r1) sort 8 % au-dessus pour `awq` et 14 % pour `tuned` :
+
+| Débit à 170 (tok/s) | r1 | r2 | r3 |
+|---|---|---|---|
+| `base` | 2 902 | 2 885 | 2 895 |
+| `awq` | 4 278 | 3 967 | 3 960 |
+| `tuned` | 4 504 | 3 963 | 3 953 |
+
+L'explication est dans les compteurs `/metrics` de vLLM. Le prefix caching est
+actif par défaut, et le benchmark tire toujours les mêmes prompts ShareGPT.
+Dans la première session, le run à 170 passait après ceux à 10 et 64 : une
+partie de ses prompts était déjà dans le cache. Dans la deuxième, il était le
+premier run après le démarrage du serveur.
+
+| Run à 170 | Tokens de prompt trouvés dans le cache |
+|---|---|
+| `awq` r1 | 23 % |
+| `tuned` r1 | 39 % |
+| `awq` et `tuned`, r2 et r3 | 0,7 % |
+
+`tuned` profitait plus du cache parce que sa mémoire est plus grande (0,95
+contre 0,9) : il gardait plus de prompts des runs précédents. `base`, dont le
+cache est presque plein à 170 (près de 90 %), n'y trouvait que 0,7 % de ses
+prompts, d'où son écart quasi nul.
+Sans cache chaud, `awq` et `tuned` sont égaux à 0,2 % près. La conclusion de la
+prédiction tient (l'écart ne vient pas de la config), mais pas sa raison : ce
+n'était pas du bruit, c'était un biais de protocole. Le même biais touche
+sans doute le point à 64, qui n'a pas été répété. Les runs à 256 et 512
+passaient après d'autres runs dans les deux sessions, d'où leur accord.
+
+#### Contextes longs : le gain AWQ fond aussi, sans courbe en U
+
+Protocole : prompts aléatoires de 2 048 tokens, 512 tokens générés par
+requête (fin de séquence ignorée), concurrence de 8 à 128, 4 × N prompts (100
+au minimum), un run par point. Une requête finie occupe 2 560 tokens, soit
+400 Mo de KV cache : `base` en loge environ 28, `awq` environ 74, `tuned`
+environ 77. Les données sont dans
+[`results/long-context/`](../results/long-context/), le tableau complet dans
+[`results/long-context/report.md`](../results/long-context/report.md).
+
+Prédiction : rapport `awq` / `base` d'environ 2,3 à 8, 1,9 à 32 et 2,8 à 128.
+Le cache de `base` sature : son débit plafonne, préemptions dès 32, TTFT vers
+30 s à 128. `tuned` fait environ 1,05 × `awq`, grâce au prefill.
+
+| Concurrence | `base` (tok/s) | `awq` (tok/s) | `tuned` (tok/s) | `awq` / `base` | `tuned` / `awq` |
+|---|---|---|---|---|---|
+| 8 | 789 | 1 773 | 1 767 | **2,25** | 1,00 |
+| 16 | 1 280 | 2 417 | 2 410 | 1,89 | 1,00 |
+| 32 | 1 990 | 3 095 | 3 134 | 1,56 | 1,01 |
+| 64 | 1 989 | 3 372 | 3 492 | 1,70 | 1,04 |
+| 128 | 2 053 | 3 031 | 3 183 | **1,48** | 1,05 |
+
+![Débit selon la charge, contextes longs](../figures/long-throughput.png)
+
+![TTFT selon la charge, contextes longs](../figures/long-ttft.png)
+
+![ITL selon la charge, contextes longs](../figures/long-itl.png)
+
+**`base` sature comme prévu.** Son débit plafonne vers 2 000 tokens/s dès 32
+requêtes, son cache est à 100 %, avec 4, 55 puis 107 préemptions à 32, 64 et
+128. Il ne fait jamais tourner plus de 38 requêtes. À 128, le TTFT moyen est de
+103 s, pas 30 : 512 requêtes font la queue derrière 38 places.
+
+**`awq` sature aussi, et c'est ce qui tue la courbe en U.** À 128, son cache
+est à 100 %, avec 84 préemptions. Il fait tourner jusqu'à 93 requêtes contre 38
+pour `base`, soit 2,4× plus. Mais chacune de ses étapes dure 132 ms contre
+83 ms, soit 1,6× plus. Le rapport des débits vaut donc environ 2,4 / 1,6 ≈ 1,5,
+ce qui est la mesure.
+
+**Pourquoi les étapes d'`awq` ralentissent autant : une hypothèse.** Chaque
+requête apporte un prompt de 2 048 tokens à lire, soit environ 61 TFLOP de
+calcul (2 × 14,8 milliards de paramètres × 2 048 tokens). AWQ allège la
+lecture des poids, pas ce calcul. Au rendement d'environ 35 % trouvé à
+saturation sur ShareGPT, un prompt coûte environ 0,5 s de GPU. À 128, `awq`
+termine environ 1,2 requête par seconde : le prefill prendrait de l'ordre de
+la moitié du temps GPU, plus les recalculs dus aux préemptions. C'est un ordre
+de grandeur, pas une mesure : seul un profilage peut le confirmer.
+
+**`tuned` ne fait mieux qu'à forte charge, et pas pour la raison prévue.** Il
+est égal à `awq` jusqu'à 32, puis 4 à 5 % au-dessus à 64 et 128, sur un seul
+run. À faible charge, son TTFT moyen est même plus élevé : 2,0 s contre 1,4 s à
+8, 3,0 s contre 1,7 s à 16, pour un TTFT p99 identique. Toutes les requêtes
+arrivant en même temps, son budget de 8 192 tokens par étape lit quatre
+prompts d'un coup, et les premiers attendent les autres. L'ITL est en échange
+5 à 10 % plus basse. Le budget par défaut d'`awq` n'apparaît pas dans les
+logs, la comparaison chiffre contre chiffre n'est donc pas possible.
+
+| Prédiction | Mesure |
+|---|---|
+| `awq512` rattrape le TTFT de `tuned` | juste : 3,8 s contre 3,2 s |
+| Son ITL double | juste : 114 à 230 ms |
+| Son débit ne bouge pas | presque : -8 % |
+| Bruit d'environ 5 %, les +5 % de `tuned` sont du bruit | bruit de 1 à 3 % ; l'écart venait du cache de préfixes |
+| Contextes longs, `awq` / `base` : 2,3 à 8 | juste : 2,25 |
+| 1,9 à 32 | 1,56 |
+| 2,8 à 128 | faux : 1,48, `awq` sature aussi |
+| `base` plafonne, préemptions dès 32 | juste |
+| TTFT de `base` vers 30 s à 128 | 103 s, à cause de la file d'attente |
+| `tuned` environ 1,05 × `awq` | juste à 128 seulement, sur un run |
+
+**Ce que la deuxième session change au verdict.** Le gain d'AWQ fond sous
+charge sur les deux charges testées : de 2,8 à 1,3 sur ShareGPT, de 2,25 à 1,5
+sur des contextes longs. Sur ShareGPT, la limite d'`awq` était
+`--max-num-seqs` ; sur des contextes longs, c'est aussi sa mémoire. La mémoire
+libérée par AWQ compte bien cette fois (2,4× plus de requêtes en cours), mais
+elle ne se traduit qu'en partie en débit.
+
 ### Les limites de ce test
 
-- **Un seul run par point.** Les écarts de quelques pourcents (`tuned` contre
-  `awq` à 64 et 170, par exemple) ne se distinguent pas du bruit.
+- **Peu de répétitions.** Seuls les points à 170, 256 et 512 sur ShareGPT ont
+  trois runs ; `awq512` et les contextes longs n'en ont qu'un. Entre deux runs
+  sur le même pod, l'écart est de 1 à 3 %.
+- **Le cache de préfixes biaise l'ordre des runs.** Les prompts ShareGPT étant
+  les mêmes d'un run à l'autre, un run qui en suit un autre sur le même serveur
+  part avec un cache chaud. Un protocole propre redémarrerait le serveur, ou
+  désactiverait le prefix caching, avant chaque point.
 - **Le pod n'est pas celui du point 2** : 16 vCPU contre 32. Le débit et l'ITL
   dépendent du GPU, mais le TTFT dépend aussi du CPU (tokenisation,
   ordonnancement). Le point à 10 requêtes suit aussi un autre protocole (débit
@@ -365,19 +518,21 @@ interactif, où le premier token compte, pas pour du traitement en lot.
 - **Les colonnes vues par le serveur sont échantillonnées toutes les 10 s.** Les
   maxima de requêtes en cours, en attente et de remplissage du cache sont donc
   approchés.
-- **ShareGPT seul.** Sur des contextes longs, le cache sature bien plus tôt, et
-  la mémoire libérée par AWQ pourrait cette fois compter pour le débit.
+- **Les contextes longs sont synthétiques.** Des tokens aléatoires et une
+  longueur fixe : ni la distribution des longueurs, ni le partage de préfixes
+  d'une vraie charge.
 - **Le goulot à saturation n'est identifié que par élimination** : la lecture
   des poids est exclue, le calcul est le candidat le plus probable, mais les
   chiffres ne collent que si le GPU tourne à environ 35 % de sa puissance
-  théorique. Ce qui consomme le reste demande un profilage.
+  théorique. Ce qui consomme le reste, et la part du prefill sur des contextes
+  longs, demandent un profilage.
 
 ## Ce que le lab ne mesure pas
 
-- **Le KV cache sous pression sur des contextes longs.** La campagne d'origine
-  plafonnait la concurrence à 10 (cache à 6 %). Le test de charge du point 6 a
-  depuis saturé le cache de `base` sur ShareGPT, mais pas sur des contextes
-  longs, où la mémoire libérée par AWQ pourrait compter pour le débit.
+- **Où passe le temps GPU à saturation.** Le test de charge du point 6 sature
+  le cache sur ShareGPT et sur des contextes longs, mais n'attribue le temps
+  des étapes (lecture, calcul, prefill, recalculs) que par le calcul théorique.
+  Il faut un profilage pour le mesurer.
 - **La dégradation du modèle quantifié.** Le harnais mesure le débit, pas la
   qualité des sorties en 4 bits. Un ×2,77 de throughput ne dit rien du coût en
   précision, et l'arbitrage mémoire contre qualité est le deuxième des cinq
@@ -387,9 +542,10 @@ interactif, où le premier token compte, pas pour du traitement en lot.
   demandent chacun leur propre protocole, avec un dataset qui penche franchement
   d'un côté. La config `tuned` ne couvre que les leviers généraux de cache et de
   batching.
-- **La variance entre runs.** Chaque point est un run unique. Les écarts de
-  l'ordre du pourcent cités ici, notamment les +1 % et +4 % contre le livre, ne
-  sont pas distinguables du bruit sans répétition.
+- **La variance entre runs de la campagne d'origine.** Ses points sont des runs
+  uniques. Le test de charge mesure un écart de 1 à 3 % entre deux runs sur le
+  même pod : les +1 % et +4 % contre le livre restent dans cet ordre de
+  grandeur.
 
 ## Le principe directeur
 

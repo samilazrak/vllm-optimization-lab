@@ -19,7 +19,9 @@ Un test de charge a ensuite poussé la concurrence jusqu'à 512. L'avantage d'AW
 passe de 2,8× à 1,3× et ne revient pas : le débit plafonne avant que le cache
 d'AWQ se remplisse, et la valeur par défaut de `--max-num-seqs` (256) laisse la
 moitié de ce cache inutilisée. La relever améliore le délai avant le premier
-token, pas le débit.
+token, pas le débit. Sur des contextes longs (prompts de 2 048 tokens), le gain
+passe de 2,25× à 1,5× : AWQ fait tourner 2,4× plus de requêtes, mais chaque
+étape est 1,6× plus lente.
 
 Y arriver demandait plus que lancer `vllm bench serve`, qui donne le débit et la
 latence mais ne dit rien de la répartition de la mémoire GPU. Or c'est elle qui
@@ -127,10 +129,18 @@ requêtes. À 256 requêtes en cours, elles ont la même ITL (environ 102 ms) : 
 taille des poids ne compte plus. Seule `base` sature son KV cache. `awq` reste
 sous 51 % de son cache, bridé par la valeur par défaut `--max-num-seqs` = 256,
 donc son TTFT atteint 22 s à 512 requêtes. `tuned` lève ce plafond : le TTFT
-tombe à 3,1 s, mais l'ITL double et le débit ne bouge pas. Détails dans
-[docs/findings.fr.md, point 6](docs/findings.fr.md).
+tombe à 3,1 s, mais l'ITL double et le débit ne bouge pas. Une config `awq512`,
+qui ne change que `--max-num-seqs`, se comporte exactement comme `tuned`. Les
+répétitions mesurent un bruit de 1 à 3 % entre runs, et montrent que l'avance
+de 5 % de `tuned` à 170 venait du cache de préfixes, chaud au premier passage.
+Détails dans [docs/findings.fr.md, point 6](docs/findings.fr.md).
 
 ![Débit selon la charge](figures/load-throughput.png)
+
+Sur des contextes longs, `awq` sature lui aussi son cache à 128 requêtes, et le
+rapport `awq` / `base` tombe de 2,25 à 1,48, sans remonter.
+
+![Débit selon la charge, contextes longs](figures/long-throughput.png)
 
 ## Écarts au livre
 
@@ -272,6 +282,16 @@ RESULTS_DIR=results/load-sweep make collect   # après avoir copié les runs -c<
 PYTHONPATH=src python -m lab.load_report      # → results/load-sweep/report.md + figures/load-*.png
 ```
 
+Les répétitions, `awq512` et les contextes longs :
+
+```bash
+CONFIGS=awq512 DATASETS=sharegpt CONCURRENCIES="256 350 512" ./scripts/03-sweep.sh
+RUN_TAG=r2 CONFIGS="base awq tuned" DATASETS=sharegpt CONCURRENCIES="170 256 512" ./scripts/03-sweep.sh
+CONFIGS="base awq tuned" DATASETS=long CONCURRENCIES="8 16 32 64 128" ./scripts/03-sweep.sh
+RESULTS_DIR=results/long-context make collect
+RESULTS_DIR=results/long-context FIG_PREFIX=long PYTHONPATH=src python -m lab.load_report
+```
+
 ## Structure
 
 | Chemin | Rôle |
@@ -287,15 +307,16 @@ PYTHONPATH=src python -m lab.load_report      # → results/load-sweep/report.md
 | [`results/summary.csv`](results/summary.csv) | Les 6 runs, une ligne chacun |
 | [`results/report.md`](results/report.md) | Rapport généré |
 | `results/raw/` | JSON de bench et logs de démarrage, versionnés |
-| [`results/load-sweep/`](results/load-sweep/) | Le test de charge : 18 runs, données brutes, rapport |
+| [`results/load-sweep/`](results/load-sweep/) | Le test de charge sur ShareGPT : 39 runs, données brutes, rapport |
+| [`results/long-context/`](results/long-context/) | Le test de charge sur contextes longs : 15 runs, données brutes, rapport |
 | [`docs/findings.fr.md`](docs/findings.fr.md) | Interprétation, écarts au livre, ce qui n'est pas reproduit |
 
 ## Limites
 
 - **La campagne d'origine plafonne la concurrence à 10.** Elle laisse le KV cache
   à 6 % de sa capacité utile. Le test de charge (point 5 ci-dessus) a depuis
-  poussé la concurrence jusqu'à 512 sur ShareGPT, mais les contextes longs
-  restent à tester.
+  saturé le cache, sur ShareGPT et sur des contextes longs, mais n'attribue le
+  temps GPU à saturation que par le calcul : il manque un profilage.
 - **Le serving distribué (étape 8 du livre) n'est pas reproduit.** Il demande deux
   pods multi-GPU aux interconnexions différentes. Les configs `tp2` et `tp4`
   existent dans `01-serve.sh` mais ne sont pas dans la matrice par défaut. Le

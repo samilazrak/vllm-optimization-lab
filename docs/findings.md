@@ -187,6 +187,11 @@ the saturation point this test looks for. The data is in
 server-side columns (running and waiting requests, KV cache usage, preemptions),
 in [`results/load-sweep/report.md`](../results/load-sweep/report.md).
 
+A second session on December 20, on a third pod (same GPU, same version),
+answered three questions left open: `awq` with only `--max-num-seqs 512`, two
+repeats at 170, 256 and 512, and long contexts. Its results are further down,
+in [“Second session”](#second-session-three-open-questions).
+
 ### The prediction, written before the run
 
 - `base` saturates around 169 concurrent requests (72,496 tokens / 429 per
@@ -309,7 +314,10 @@ the memory AWQ frees goes unused.
 
 **`tuned` lifts that cap, and trades waiting for slowness.** With
 `--max-num-seqs 512`, it runs up to 509 requests at once and fills its cache to
-95 %. Its throughput does not rise: +5 % at 64 and 170, around 0 at 256 and 350, -9 % at 512, on a single run per point. At
+95 %. Its throughput does not rise: +5 % at 64 and 170, around 0 at 256 and
+350, -9 % at 512. The +5 % at 64 and 170 is a measurement artifact, explained
+in the second session: the repeats put `awq` and `tuned` within 0.2 % of each
+other at 170. At
 512, TTFT drops from 22.3 to 3.1 s, but ITL doubles, from 113 to 229 ms. Over an
 average 206-token response, total duration does not improve: about 46 s for
 `awq` against about 50 s for `tuned`. That is a good trade for interactive use,
@@ -344,10 +352,151 @@ where the first token matters, not for batch processing.
 | `tuned` beats `awq` by about 3 % | wrong on throughput; the `--max-num-seqs` intuition was right, but the effect is on latency |
 | U-shaped `awq` / `base` ratio | refuted |
 
+### Second session: three open questions
+
+The prediction was again written before the run. The `base`, `awq` and `tuned`
+configs are unchanged; `awq512` is added, that is `awq` with
+`--max-num-seqs 512` and nothing else.
+
+#### `max-num-seqs` alone explains how `tuned` behaves
+
+Prediction: with the cap lifted, `awq512` catches up with the TTFT of `tuned`,
+its ITL doubles and its throughput does not move.
+
+| At 512 requests | `awq` | `awq512` | `tuned` |
+|---|---|---|---|
+| Total throughput (tok/s) | 4,070 | 3,734 | 3,762 |
+| Mean TTFT | 22.4 s | 3.8 s | 3.2 s |
+| Mean ITL | 114 ms | 230 ms | 230 ms |
+| Running requests (max) | 256 | 512 | 512 |
+
+`awq512` behaves like `tuned`, within 3 % on throughput (a single run for
+`awq512`). The other `tuned` settings (memory at 0.95, an 8,192-token budget
+per step, block size 16) change almost nothing on ShareGPT. The prediction was
+right on TTFT and ITL, wrong on throughput: lifting the cap costs about 8 % of
+throughput at 512.
+
+#### Noise is small, and the 5 % gap came from the prefix cache
+
+Prediction: run-to-run noise is about 5 %, so the +5 % of `tuned` at 64 and 170
+is noise.
+
+The r2 and r3 repeats run on the same pod, one after the other. Between them,
+the gap is 1 to 3 %: at 256, `awq` gives 4,264 and 4,270 tokens/s, `tuned`
+4,260 and 4,298. At 170, however, the first-session run (r1) comes out 8 %
+higher for `awq` and 14 % higher for `tuned`:
+
+| Throughput at 170 (tok/s) | r1 | r2 | r3 |
+|---|---|---|---|
+| `base` | 2,902 | 2,885 | 2,895 |
+| `awq` | 4,278 | 3,967 | 3,960 |
+| `tuned` | 4,504 | 3,963 | 3,953 |
+
+The explanation is in vLLM's `/metrics` counters. Prefix caching is on by
+default, and the benchmark always draws the same ShareGPT prompts. In the first
+session, the 170 run came after the 10 and 64 runs: part of its prompts was
+already in the cache. In the second, it was the first run after server start.
+
+| Run at 170 | Prompt tokens found in the cache |
+|---|---|
+| `awq` r1 | 23 % |
+| `tuned` r1 | 39 % |
+| `awq` and `tuned`, r2 and r3 | 0.7 % |
+
+`tuned` benefited more because its memory is larger (0.95 against 0.9): it kept
+more prompts from earlier runs. `base`, whose cache is nearly full at 170 (close
+to 90 %), found only 0.7 % of its prompts there,
+hence its near-zero gap. Without a warm cache, `awq` and `tuned`
+are within 0.2 % of each other. The prediction's conclusion holds (the gap does
+not come from the config), but not its reason: it was not noise, it was a
+protocol bias. The same bias probably affects the 64 point, which was not
+repeated. The 256 and 512 runs came after other runs in both sessions, hence
+their agreement.
+
+#### Long contexts: the AWQ gain shrinks too, with no U-shape
+
+Protocol: random 2,048-token prompts, 512 generated tokens per request (end of
+sequence ignored), concurrency from 8 to 128, 4 × N prompts (100 at least), one
+run per point. A finished request holds 2,560 tokens, or 400 MB of KV cache:
+`base` fits about 28, `awq` about 74, `tuned` about 77. The data is in
+[`results/long-context/`](../results/long-context/), the full table in
+[`results/long-context/report.md`](../results/long-context/report.md).
+
+Prediction: an `awq` / `base` ratio of about 2.3 at 8, 1.9 at 32 and 2.8 at
+128. The `base` cache saturates: its throughput plateaus, preemptions from 32,
+TTFT around 30 s at 128. `tuned` reaches about 1.05 × `awq`, thanks to prefill.
+
+| Concurrency | `base` (tok/s) | `awq` (tok/s) | `tuned` (tok/s) | `awq` / `base` | `tuned` / `awq` |
+|---|---|---|---|---|---|
+| 8 | 789 | 1,773 | 1,767 | **2.25** | 1.00 |
+| 16 | 1,280 | 2,417 | 2,410 | 1.89 | 1.00 |
+| 32 | 1,990 | 3,095 | 3,134 | 1.56 | 1.01 |
+| 64 | 1,989 | 3,372 | 3,492 | 1.70 | 1.04 |
+| 128 | 2,053 | 3,031 | 3,183 | **1.48** | 1.05 |
+
+![Throughput under load, long contexts](../figures/long-throughput.png)
+
+![TTFT under load, long contexts](../figures/long-ttft.png)
+
+![ITL under load, long contexts](../figures/long-itl.png)
+
+**`base` saturates as predicted.** Its throughput plateaus around 2,000
+tokens/s from 32 requests, its cache is at 100 %, with 4, 55 and then 107
+preemptions at 32, 64 and 128. It never runs more than 38 requests. At 128,
+mean TTFT is 103 s, not 30: 512 requests queue behind 38 slots.
+
+**`awq` saturates too, and that is what kills the U-shape.** At 128, its cache
+is at 100 %, with 84 preemptions. It runs up to 93 requests against 38 for
+`base`, 2.4× more. But each of its steps takes 132 ms against 83 ms, 1.6×
+longer. The throughput ratio is therefore about 2.4 / 1.6 ≈ 1.5, which is the
+measurement.
+
+**Why `awq` steps slow down that much: a hypothesis.** Each request brings a
+2,048-token prompt to read, about 61 TFLOP of compute (2 × 14.8 billion
+parameters × 2,048 tokens). AWQ lightens weight reads, not this compute. At the
+roughly 35 % efficiency found at saturation on ShareGPT, one prompt costs about
+0.5 s of GPU time. At 128, `awq` completes about 1.2 requests per second:
+prefill would take on the order of half the GPU time, plus the recomputes
+caused by preemptions. This is an order of magnitude, not a measurement: only
+profiling can confirm it.
+
+**`tuned` only does better under heavy load, and not for the predicted
+reason.** It matches `awq` up to 32, then sits 4 to 5 % above at 64 and 128, on
+a single run. Under light load, its mean TTFT is even higher: 2.0 s against
+1.4 s at 8, 3.0 s against 1.7 s at 16, with the same p99 TTFT. Since all
+requests arrive at once, its 8,192-token budget per step reads four prompts at
+a time, and the first ones wait for the others. ITL is 5 to 10 % lower in
+exchange. The default budget of `awq` does not appear in the logs, so a
+number-for-number comparison is not possible.
+
+| Prediction | Measurement |
+|---|---|
+| `awq512` catches up with the TTFT of `tuned` | right: 3.8 s against 3.2 s |
+| Its ITL doubles | right: 114 to 230 ms |
+| Its throughput does not move | almost: -8 % |
+| Noise around 5 %, the +5 % of `tuned` is noise | noise of 1 to 3 %; the gap came from the prefix cache |
+| Long contexts, `awq` / `base`: 2.3 at 8 | right: 2.25 |
+| 1.9 at 32 | 1.56 |
+| 2.8 at 128 | wrong: 1.48, `awq` saturates too |
+| `base` plateaus, preemptions from 32 | right |
+| `base` TTFT around 30 s at 128 | 103 s, because of the queue |
+| `tuned` about 1.05 × `awq` | right at 128 only, on one run |
+
+**What the second session changes in the verdict.** The AWQ gain shrinks under
+load on both workloads tested: from 2.8 to 1.3 on ShareGPT, from 2.25 to 1.5 on
+long contexts. On ShareGPT, the limit for `awq` was `--max-num-seqs`; on long
+contexts, it is also its memory. The memory AWQ frees does count this time
+(2.4× more running requests), but only part of it turns into throughput.
+
 ### Limits of this test
 
-- **One run per point.** Gaps of a few percent (`tuned` against `awq` at 64 and
-  170, for instance) cannot be told apart from noise.
+- **Few repeats.** Only the 170, 256 and 512 ShareGPT points have three runs;
+  `awq512` and the long contexts have one. Between two runs on the same pod, the
+  gap is 1 to 3 %.
+- **The prefix cache biases run order.** Since the ShareGPT prompts are the same
+  from one run to the next, a run that follows another on the same server
+  starts with a warm cache. A clean protocol would restart the server, or turn
+  prefix caching off, before each point.
 - **The pod is not the one from point 2**: 16 vCPUs against 32. Throughput and
   ITL depend on the GPU, but TTFT also depends on the CPU (tokenization,
   scheduling). The 10-request point also follows a different protocol
@@ -356,19 +505,20 @@ where the first token matters, not for batch processing.
   throughputs are close (1,243 against 1,334 tokens/s for `awq`).
 - **The server-side columns are sampled every 10 s.** The maxima for running
   and waiting requests and for cache usage are therefore approximate.
-- **ShareGPT only.** With long contexts the cache saturates much earlier, and
-  the memory AWQ frees might then matter for throughput.
+- **The long contexts are synthetic.** Random tokens and a fixed length:
+  neither the length distribution nor the prefix sharing of a real workload.
 - **The bottleneck at saturation is only identified by elimination**: weight
   reads are ruled out, compute is the most likely candidate, but the numbers
   only add up if the GPU runs at about 35 % of its theoretical peak. What
-  consumes the rest takes profiling.
+  consumes the rest, and the share of prefill with long contexts, take
+  profiling.
 
 ## What the lab does not measure
 
-- **The KV cache under pressure with long contexts.** The original campaign
-  capped concurrency at 10 (cache at 6 %). The load test in point 6 has since
-  saturated the `base` cache on ShareGPT, but not with long contexts, where the
-  memory AWQ frees might matter for throughput.
+- **Where GPU time goes at saturation.** The load test in point 6 saturates the
+  cache on ShareGPT and with long contexts, but only attributes step time
+  (reads, compute, prefill, recomputes) through the theoretical calculation.
+  Measuring it takes profiling.
 - **Quantized model degradation.** The harness measures throughput, not output
   quality at 4 bits. A 2.77× throughput gain says nothing about the precision
   cost, and the memory-versus-quality tradeoff is the second of the chapter's
@@ -377,9 +527,9 @@ where the first token matters, not for batch processing.
   speculative decoding for decode-heavy ones each require their own protocol,
   with a dataset that leans firmly one way. The `tuned` config only covers the
   general caching and batching levers.
-- **Variance between runs.** Every data point is a single run. The percent-level
-  gaps quoted here, in particular the +1 % and +4 % against the book, are not
-  distinguishable from noise without repetition.
+- **Variance between runs in the original campaign.** Its data points are
+  single runs. The load test measures a 1 to 3 % gap between two runs on the
+  same pod: the +1 % and +4 % against the book stay within that range.
 
 ## The guiding principle
 
